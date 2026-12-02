@@ -5,6 +5,7 @@ import pygame
 import os
 import time
 import threading
+import queue
 import torch
 import torch.nn as nn
 import torchaudio
@@ -33,6 +34,7 @@ class MusicPlayer:
         self.bg_image = None
         self.cover_image = None
         self.classification_active = False
+        self.prediction_queue = queue.Queue()
         
         # Audio classification setup
         #self.model = self.load_model_from_checkpoint("/Users/mac/Downloads/content/saved_models_new20250721_184805/best_model_weights.pth")
@@ -44,6 +46,9 @@ class MusicPlayer:
         
         # Start the classification thread
         self.start_classification_thread()
+
+        # Let the main thread apply predictions safely
+        self.poll_prediction_queue()
     
     def setup_ui(self):
         # Set window size
@@ -472,14 +477,17 @@ class MusicPlayer:
             waveform = torch.nn.functional.pad(waveform, (0, padding))
         return waveform, sample_rate
 
-    def preprocess(self, data_path, sample_rate=44100, duration=5):
-        waveform, sample_rate = self.create_waveforms_and_standard_waveform(data_path, sample_rate)
+    def preprocess_waveform(self, waveform, sample_rate=44100, duration=5):
         waveform = self.create_single_channel(waveform)
         waveform, sample_rate = self.trim_or_pad(waveform, duration, sample_rate)
         mel_spec = self.create_melspectrogram(waveform, sample_rate)
         mel_spec = (mel_spec - mel_spec.mean()) / (mel_spec.std() + 1e-6)
-        mel_spec = mel_spec.unsqueeze(0)  
+        mel_spec = mel_spec.unsqueeze(0)
         return mel_spec
+
+    def preprocess(self, data_path, sample_rate=44100, duration=5):
+        waveform, sample_rate = self.create_waveforms_and_standard_waveform(data_path, sample_rate)
+        return self.preprocess_waveform(waveform, sample_rate, duration)
 
     class AudioCNN(nn.Module):
         def __init__(self):
@@ -524,7 +532,7 @@ class MusicPlayer:
 
     def load_model_from_checkpoint(self, checkpoint_path):
         model = self.AudioCNN()
-        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
         model.load_state_dict(checkpoint)
         model.eval()
         return model
@@ -547,8 +555,7 @@ class MusicPlayer:
                     print(f"[{timestamp}] → Too quiet, skipping")
                     continue
 
-                torchaudio.save("temp.wav", waveform, sample_rate)
-                mel_spec = self.preprocess("temp.wav")
+                mel_spec = self.preprocess_waveform(waveform, sample_rate)
                 
                 with torch.no_grad():
                     output = self.model(mel_spec)
@@ -557,11 +564,9 @@ class MusicPlayer:
                     timestamp = time.strftime("%H:%M:%S")
                     print(f"[{timestamp}] → Predicted: {label}")
 
-                    # 🔉 Adjust volume based on prediction
-                    if label == "Speaking":
-                        pygame.mixer.music.set_volume(self.reduced_volume)
-                    else:
-                        pygame.mixer.music.set_volume(self.default_volume)
+                    # Send the prediction to the main thread through a queue.
+                    # The main thread owns the UI and applies the volume change.
+                    self.prediction_queue.put(label)
 
 
             except Exception as e:
@@ -572,23 +577,42 @@ class MusicPlayer:
         self.classification_active = True
         classification_thread = threading.Thread(target=self.record_and_predict_every_5s, daemon=True)
         classification_thread.start()
-    
+
+    def poll_prediction_queue(self):
+        latest_label = None
+
+        while True:
+            try:
+                latest_label = self.prediction_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        if latest_label is not None:
+            if latest_label == "Speaking":
+                pygame.mixer.music.set_volume(self.reduced_volume)
+                self.classification_label.config(
+                    text="Audio Classification: Speaking",
+                    foreground="orange"
+                )
+            else:
+                pygame.mixer.music.set_volume(self.default_volume)
+                self.classification_label.config(
+                    text=f"Audio Classification: {latest_label}",
+                    foreground="green"
+                )
+
+        if self.classification_active:
+            try:
+                self.root.after(100, self.poll_prediction_queue)
+            except tk.TclError:
+                pass
+
     def on_close(self):
         self.classification_active = False
-        
-        # Clean up temporary audio files
-        temp_files = ["temp.wav"]  # Add any other temp files you create
-        for temp_file in temp_files:
-            try:
-                if os.path.exists(temp_file):
-                    os.remove(temp_file)
-                    print(f"Deleted temporary file: {temp_file}")
-            except Exception as e:
-                print(f"Error deleting temporary file {temp_file}: {e}")
-        
+
         # Ensure pygame shuts down cleanly
         pygame.mixer.quit()
-        
+
         self.root.destroy()
 
 if __name__ == "__main__":
